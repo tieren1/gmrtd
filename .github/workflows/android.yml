@@ -1,0 +1,43 @@
+name: Build Android AAR
+
+# Runs on pull requests, and is called by release-please.yml to build the
+# release asset, so that releases ship exactly what pull requests verify.
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify AAR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # gomobile reads ANDROID_NDK_HOME, which the runner image points at NDK
+      # r27. 16 KB page alignment needs r28 or later.
+      - name: Select latest NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+      - name: gomobile init
+        run: gomobile init
+      - name: Show toolchain versions
+        run: |
+          go version
+          go version -m "$(command -v gomobile)" | grep -E 'go1|mod'
+          grep Pkg.Revision "$ANDROID_NDK_HOME/source.properties"
+      - name: Build and verify Android AAR
+        run: make android
+      - name: Save Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aar
+          path: dist/android/gmrtd.aar
