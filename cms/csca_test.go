@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/asn1"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -69,41 +70,11 @@ func TestCscaCertPool(t *testing.T) {
 				t.Errorf("(CryptoHashByOid) unexpected error: %s", err)
 			}
 
-			var isSelfSignedCert bool = true
-			var skipVerification bool = false
-
-			// check whether certificate references a different authority (i.e. !self-signed)
-			// TODO - also check that aki != ski
-			if aki != nil {
-				isSelfSignedCert = false
-			}
-
-			// TODO - need to try and get to bottom of why these certs (6,8,298) are failing,
-			//		  for now we'll just selectively ignore them when it comes to checking
-			//		  the self-signed signature
-			//
-			//				- 6/8 are duplicates so probably cross-signing
-			//				- 298 appears to be unique, if so, harder to drop
-
-			// skip idx=6, Latvia
-			if bytes.Equal(*ski, utils.HexToBytes("8f7faa0b418d162b202a71fd631acdbd965ff5e8")) {
-				skipVerification = true
-			}
-
-			// skip idx=8, Latvia
-			if bytes.Equal(*ski, utils.HexToBytes("7bbfa1cda753d6abc3e5fe6eafd7b74abef6af08")) {
-				skipVerification = true
-			}
-
-			// skip idx=298, Estonia
-			if bytes.Equal(*ski, utils.HexToBytes("a97a0fc4047c7561bcb7e59935fe7aac7eebab22")) {
-				// observed error: Invalid RSA signature
-				skipVerification = true
-			}
-
-			if skipVerification {
-				continue
-			}
+			// a certificate without an 'aki' is only self-signed if it is also self-issued (issuer == subject)
+			// NB some older link certs (e.g. Latvia 004->005, Estonia 2016->2019) omit the 'aki', even though
+			//    they're signed by the country's previous CSCA key, so must NOT be checked against their own key
+			isSelfIssued := bytes.Equal(cert.TbsCertificate.Issuer.FullBytes, cert.TbsCertificate.Subject.FullBytes)
+			isSelfSignedCert := aki == nil && isSelfIssued
 
 			if isSelfSignedCert {
 				err := VerifySignature(cert.TbsCertificate.SubjectPublicKeyInfo.FullBytes, *digestAlg, digest, cert.SignatureAlgorithm.Algorithm, cert.SignatureValue.Bytes)
@@ -111,11 +82,16 @@ func TestCscaCertPool(t *testing.T) {
 					t.Errorf("error verifying signature (self-signed): %s", err)
 				}
 			} else {
-				if aki == nil {
-					t.Fatalf("'aki' is missing for !self-signed certificate")
-				}
+				var parentCerts []Certificate
+				var akiBytes []byte
 
-				var parentCerts []Certificate = certPool.BySKI(aki.KeyIdentifier)
+				if aki != nil {
+					akiBytes = aki.KeyIdentifier
+					parentCerts = certPool.BySKI(akiBytes)
+				} else {
+					// no 'aki', so locate the parent(s) by name
+					parentCerts = certsBySubject(certificates, cert.TbsCertificate.Issuer.FullBytes)
+				}
 
 				// TODO - should check how many of these are link certs where the original parent is no longer present
 				//			- maybe we should ignore link certs... especially for populating the cert pool also
@@ -136,7 +112,10 @@ func TestCscaCertPool(t *testing.T) {
 						bytes.Equal(*ski, utils.HexToBytes("db04dae635a2cbecd63f8d60c2060efd5df719e3")) ||
 						bytes.Equal(*ski, utils.HexToBytes("76ecb9957793744901c6e392f55327426fa10b50")) ||
 						bytes.Equal(*ski, utils.HexToBytes("da62498e35cabec861a39d459fa8a5bd037b729c")) ||
-						bytes.Equal(*ski, utils.HexToBytes("91fb674b8082ff4d540c9ab3234b7f0ec85debe3")) {
+						bytes.Equal(*ski, utils.HexToBytes("91fb674b8082ff4d540c9ab3234b7f0ec85debe3")) ||
+						// Latvia 004->005 link cert: the parent (004) was dropped from the master-lists in 2026,
+						// but the signature is verified in TestCscaLinkCertsWithoutAKI
+						bytes.Equal(*ski, utils.HexToBytes("8f7faa0b418d162b202a71fd631acdbd965ff5e8")) {
 						continue
 					}
 				}
@@ -147,10 +126,132 @@ func TestCscaCertPool(t *testing.T) {
 
 				valid := verifySignatureAgainstCerts(parentCerts, *digestAlg, digest, cert.SignatureAlgorithm.Algorithm, cert.SignatureValue.Bytes)
 				if !valid {
-					t.Errorf("error verifying signature (!self-signed): idx:%1d cnt(parentCerts):%1d, ski:%x, aki:%x", i, len(parentCerts), *ski, aki.KeyIdentifier)
+					t.Errorf("error verifying signature (!self-signed): idx:%1d cnt(parentCerts):%1d, ski:%x, aki:%x", i, len(parentCerts), *ski, akiBytes)
 				}
 			}
 		}
+	}
+}
+
+// certsBySubject returns the certificates whose (DER encoded) subject matches the specified name.
+func certsBySubject(certs []Certificate, subject []byte) []Certificate {
+	var out []Certificate
+
+	for i := range certs {
+		if bytes.Equal(certs[i].TbsCertificate.Subject.FullBytes, subject) {
+			out = append(out, certs[i])
+		}
+	}
+
+	return out
+}
+
+// Some older link certs omit the 'aki', so look like self-signed certs unless the issuer/subject are compared.
+// Confirm that they're signed by the previous CSCA key of the country, and NOT by their own key.
+// NB uses an older master-list, as the Latvian parent (004) is missing from the current lists.
+func TestCscaLinkCertsWithoutAKI(t *testing.T) {
+	masterList, err := os.ReadFile("master_list/DE_ML_2026-01-08-12-20-54.ml")
+	if err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+
+	certPool, err := CreateCertPoolFromSignedData(masterList, de_masterListRootCA)
+	if err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+
+	certs := certPool.All()
+
+	testCases := []struct {
+		name          string
+		ski           []byte
+		parentSki     []byte
+		parentMissing bool
+	}{
+		{
+			name: "Latvia 003->004",
+			ski:  utils.HexToBytes("7bbfa1cda753d6abc3e5fe6eafd7b74abef6af08"),
+			// parent (003) is not present in any of our master-lists, so the signature cannot be verified
+			// NB cert matches the '003-to-004' link cert published by Latvia (SHA-1: 1ca9409951389456dfd639bd6ceb65f1800697a5)
+			//    see https://www.pmlp.gov.lv/en/latvian-csca
+			parentMissing: true,
+		},
+		{
+			name:      "Latvia 004->005",
+			ski:       utils.HexToBytes("8f7faa0b418d162b202a71fd631acdbd965ff5e8"),
+			parentSki: utils.HexToBytes("7bbfa1cda753d6abc3e5fe6eafd7b74abef6af08"),
+		},
+		{
+			name:      "Estonia 2016->2019",
+			ski:       utils.HexToBytes("a97a0fc4047c7561bcb7e59935fe7aac7eebab22"),
+			parentSki: utils.HexToBytes("eea07e9416c31f3f805d4aea2dea7c2a946d92c3"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var link *Certificate
+
+			// NB the self-signed cert, for the same key, has the same 'ski'
+			skiCerts := certPool.BySKI(tc.ski)
+			for i := range skiCerts {
+				tbs := &skiCerts[i].TbsCertificate
+				if !bytes.Equal(tbs.Issuer.FullBytes, tbs.Subject.FullBytes) {
+					link = &skiCerts[i]
+				}
+			}
+			if link == nil {
+				t.Fatal("link cert not found")
+			}
+
+			aki, err := link.TbsCertificate.Extensions.AuthorityKeyIdentifier()
+			if err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+			if aki != nil {
+				t.Fatal("link cert was expected to have no 'aki'")
+			}
+
+			digestAlg, err := link.SignatureAlgorithm.DetermineDigestAlgFromSigAlg()
+			if err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+			digest, err := cryptoutils.CryptoHashByOid(*digestAlg, link.TbsCertificate.Raw)
+			if err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+
+			verifiedBy := func(parents []Certificate) bool {
+				return verifySignatureAgainstCerts(parents, *digestAlg, digest, link.SignatureAlgorithm.Algorithm, link.SignatureValue.Bytes)
+			}
+
+			if verifiedBy([]Certificate{*link}) {
+				t.Error("link cert must not verify against its own key")
+			}
+
+			parents := certsBySubject(certs, link.TbsCertificate.Issuer.FullBytes)
+			if tc.parentMissing {
+				if len(parents) != 0 {
+					t.Errorf("parent is now available (cnt:%d), so the signature should be verified", len(parents))
+				}
+				return
+			}
+
+			parentFound := false
+			for i := range parents {
+				ski, err := parents[i].TbsCertificate.Extensions.SubjectKeyIdentifier()
+				if err != nil {
+					t.Fatalf("Unexpected error: %s", err)
+				}
+				parentFound = parentFound || bytes.Equal(*ski, tc.parentSki)
+			}
+			if !parentFound {
+				t.Errorf("expected parent not found (ski:%x)", tc.parentSki)
+			}
+			if !verifiedBy(parents) {
+				t.Error("link cert signature should verify against the previous CSCA key")
+			}
+		})
 	}
 }
 
